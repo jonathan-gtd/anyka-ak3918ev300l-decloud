@@ -15,6 +15,7 @@ Tested on a PTZ camera sold with the InstaView app (board `EVB_CBDM_AK3918EV300L
 | Cloud app removed, no outbound traffic (only ports 22, 80, 554 and WS-Discovery open) | ✅ |
 | RTSP **H.265** `rtsp://<ip>:554/vs0` 1920×1080 and `/vs1` 640×360, ~15 fps | ✅ |
 | **JPEG snapshot** `http://<ip>/snapshot.jpg` 1920×1080, refreshed every second (hardware JPEG encoder) | ✅ |
+| **Timestamp** `YYYY-MM-DD HH:MM:SS` (local time) drawn by the ISP in the top left corner of both streams and of the snapshot; `OSD=0` in `/conf/osd.conf` removes it | ✅ |
 | **ONVIF** `http://<ip>/onvif/device_service` (onvif_simple_server): Profile S + Profile T / Media2 with H.265, stream and snapshot URIs, WS-Discovery | ✅ |
 | Wi-Fi client (WPA2), DHCP, automatic reconnection | ✅ |
 | SSH (dropbear, key and password), full BusyBox (vi, top, awk, nc…), NTP | ✅ |
@@ -75,12 +76,14 @@ Only the **app** partition (`mtd4`, squashfs mounted on `/app`) is rewritten. Pe
 | `/conf/dropbear/authorized_keys`, `ed25519_host_key` | SSH keys |
 | `/conf/shadow` | optional root password (bind-mounted over the read-only `/etc/shadow`) |
 | `/conf/hostname`, `/conf/rtsp.ini`, `/conf/update_url` | optional overrides |
+| `/conf/daynight.conf` | optional day/night thresholds (`DN_D2N=`, `DN_NIGHT=`, `DN_N2D=`, `DN_PROBE=`, `DN_PROBE_MAX=`, `DN_BRIGHTER=`, see `rtsp/patch_daynight.py`), read when rtspd starts |
+| `/conf/osd.conf` | optional, `OSD=0` removes the timestamp from the picture, read when rtspd starts |
 
 ## Repository layout
 
 ```
 firmware/  extract_dump.sh  mkapp.sh  mkfull.sh  overlay/{init,etc,bin}
-rtsp/      build_rtsp.sh + patches applied to the SDK "rtsp" sample
+rtsp/      build_rtsp.sh + patches applied to the SDK "rtsp" sample, timestamp font (osd_font.h, made by mkosdfont.py)
 tools/     build_tools.sh (static BusyBox 1.36.1 + Dropbear 2024.86, wdkeep, notso) + dropbear patch
 src/       wdkeep.c (watchdog keeper)  notso.c (disable TSO/GSO/GRO/SG)
 serial/    PowerShell serial relay used during bring-up (serlog/sq/sercmd/camup)

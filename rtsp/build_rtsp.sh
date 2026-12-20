@@ -20,6 +20,7 @@ python3 $REPO/rtsp/patch_ip.py ak_rtsp_server_sample.c       # announce the wlan
 python3 $REPO/rtsp/patch_noaudio.py ak_rtsp_stream.c         # no audio track (a dead one stalls librtsp_server)
 python3 $REPO/rtsp/patch_snapshot.py ak_rtsp_stream.c        # JPEG snapshot thread (1 fps -> /tmp/www/snapshot.jpg)
 python3 $REPO/rtsp/patch_daynight.py ak_rtsp_stream.c        # automatic day/night (IR-cut, IR LEDs, ISP profile)
+python3 $REPO/rtsp/patch_osd.py ak_rtsp_stream.c             # timestamp overlay, top left corner of both streams
 [ "${DBG:-0}" = 1 ] && python3 $REPO/rtsp/patch_debug.py ak_rtsp_stream.c ak_rtsp_server_sample.c
 
 for f in ak_rtsp_server_sample.c ak_rtsp_stream.c aas_ini_parser.c; do

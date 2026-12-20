@@ -1,10 +1,16 @@
 import sys
 # Add an automatic day/night thread to ak_rtsp_stream.c.
-# Day/night is decided from the ISP luminance index (ak_vpss_get_cur_lumi, high = dark) with a wide
-# hysteresis (DN_D2N / DN_N2D) and a 30 s minimum per state. At night, every DN_PROBE s (300) the IR LEDs are
-# switched off for ~2.5 s to check whether it is really daylight. On a switch: IR-cut pulse (GPIO 17/18), IR LEDs (GPIO 56),
-# ISP day/night profile (ak_vi_switch_mode). Mode: /tmp/daynight.mode = auto | day | night (default auto).
-# State in /tmp/daynight.state, luminance trace in /tmp/daynight.log. DN=0 in the environment disables it.
+# Day/night is decided from the ISP luminance index (ak_vpss_get_cur_lumi, high = dark). The day and night
+# ISP profiles give very different indexes for the same scene (~10x), so every decision is confirmed by a
+# probe on ONE scale: IR-cut filter out, night profile, IR LEDs off for ~2.5 s.
+#   day  : index > DN_D2N for 3 s -> probe; night if probe > DN_NIGHT, otherwise back to day
+#   night: probe when the IR-lit index stays below DN_BRIGHTER % of its baseline for DN_BRIGHT_SEC s (dawn,
+#          light switched on), or every DN_PROBE_MAX s as a fallback;
+#          day if probe < DN_N2D. At most one probe every DN_PROBE s, 30 s minimum per state.
+# Thresholds come from the environment (video.sh sources /conf/daynight.conf). On a switch: IR-cut pulse
+# (GPIO 17/18), IR LEDs (GPIO 56), ISP day/night profile (ak_vi_switch_mode). Mode: /tmp/daynight.mode =
+# auto | day | night (default auto). State in /tmp/daynight.state, luminance trace in /tmp/daynight.log.
+# DN=0 in the environment disables it.
 p = sys.argv[1]
 s = open(p, encoding='latin-1').read()
 
@@ -42,11 +48,12 @@ static void dn_gpio_out(int g)
     snprintf(p, sizeof(p), "/sys/class/gpio/gpio%d/direction", g);
     dn_write(p, "low");
 }
-static void dn_apply(int night)
+/* night: filter out + ISP night profile; ir: IR LEDs on/off (off = probe on the night scale) */
+static void dn_set(int night, int ir)
 {
     if (night) {
         ak_vi_switch_mode(VIDEO_DEV0, VI_MODE_NIGHTTIME);
-        dn_gpio(DN_IR_LED, 1);
+        dn_gpio(DN_IR_LED, ir);
         dn_gpio(DN_IRCUT_DAY, 0); dn_gpio(DN_IRCUT_NIGHT, 1);
         ak_sleep_ms(150);
         dn_gpio(DN_IRCUT_NIGHT, 0);
@@ -57,8 +64,41 @@ static void dn_apply(int night)
         dn_gpio(DN_IR_LED, 0);
         ak_vi_switch_mode(VIDEO_DEV0, VI_MODE_DAY_OUTDOOR);
     }
+}
+static void dn_apply(int night)
+{
+    dn_set(night, night);
     dn_write("/tmp/daynight.state", night ? "night\n" : "day\n");
     printf("DAYNIGHT: -> %s\n", night ? "night" : "day");
+}
+static int dn_env(const char *name, int def)
+{
+    const char *v = getenv(name);
+    return v && *v ? atoi(v) : def;
+}
+static int dn_lumi(void)
+{
+    int l = -1;
+    ak_vpss_get_cur_lumi(VIDEO_DEV0, &l);
+    return l;
+}
+/* Ambient light on ONE scale whatever the current state: filter out, night ISP profile, IR LEDs off.
+ * The day profile index is ~10x the night one for the same scene, so day and night readings
+ * cannot be compared with each other. The caller restores the state afterwards. */
+static int dn_probe(int cur)
+{
+    if (cur == 1) dn_gpio(DN_IR_LED, 0); else dn_set(1, 0);
+    /* wait for the auto exposure to settle: a fixed 2.5 s left the reading biased towards the state it
+     * started from (same scene: ~1300 from night, ~2800 from day). Stable = within 5 % over 1 s, max 8 s. */
+    ak_sleep_ms(1500);
+    int prev = dn_lumi(), l = prev;
+    for (int t = 1500; t < 8000; t += 500) {
+        ak_sleep_ms(500);
+        l = dn_lumi();
+        if (t >= 2500 && l >= 0 && prev >= 0 && abs(l - prev) * 20 <= prev) break;
+        if (t % 1000 == 0) prev = l;
+    }
+    return l;
 }
 static void *daynight_th(void *arg)
 {
@@ -66,62 +106,66 @@ static void *daynight_th(void *arg)
     ak_thread_set_name("daynight_th");
     dn_gpio_out(DN_IRCUT_NIGHT); dn_gpio_out(DN_IRCUT_DAY); dn_gpio_out(DN_IR_LED);
 
-    struct dn_threshold th;
-    memset(&th, 0, sizeof(th));
-    th.day_to_night_lum = getenv("DN_D2N") ? atoi(getenv("DN_D2N")) : 3584;
-    th.night_to_day_lum = getenv("DN_N2D") ? atoi(getenv("DN_N2D")) : 1536;
-    th.lock_time = 60000;
-    for (int i = 0; i < 5; i++)  th.night_cnt[i] = 15000;
-    for (int i = 0; i < 10; i++) th.day_cnt[i] = 300000;
-    int r = ak_vpss_set_auto_day_night_param(VIDEO_DEV0, &th);
-    printf("DAYNIGHT: thresholds d2n=%d n2d=%d (ret %d)\n", th.day_to_night_lum, th.night_to_day_lum, r);
+    /* DN_D2N   : day profile index above which night is suspected (then confirmed by a probe)
+     * DN_NIGHT : probe (night scale, IR off) above which it is night
+     * DN_N2D   : probe below which it is day (DN_N2D < DN_NIGHT = hysteresis)
+     * DN_PROBE : minimum seconds between two probes
+     * DN_PROBE_MAX : at night, probe at least this often even if the IR-lit scene does not change
+     * DN_BRIGHTER  : at night, probe early when the IR-lit index stays below this % of its baseline...
+     * DN_BRIGHT_SEC: ...for this many seconds (ignores people, car lights, noise) */
+    int d2n = dn_env("DN_D2N", 3584), n2d = dn_env("DN_N2D", 1536), nlvl = dn_env("DN_NIGHT", 2560);
+    int probe = dn_env("DN_PROBE", 300), probe_max = dn_env("DN_PROBE_MAX", 10800);
+    int brighter = dn_env("DN_BRIGHTER", 75), bright_sec = dn_env("DN_BRIGHT_SEC", 120), bright_cnt = 0;
+    if (nlvl < n2d) nlvl = n2d;
+    printf("DAYNIGHT: d2n=%d night=%d n2d=%d probe=%d/%d brighter=%d%% for %d s\n", d2n, nlvl, n2d, probe, probe_max,
+           brighter, bright_sec);
 
-    int cur = -1, cand = -1, cnt = 0, tick = 0, last_sw = -1000;
-    int d2n = th.day_to_night_lum, n2d = th.night_to_day_lum;
-    int probe = getenv("DN_PROBE") ? atoi(getenv("DN_PROBE")) : 300, last_probe = 0;
-    ak_sleep_ms(5000);                /* let the AE settle before the first decision */
+    int cur = -1, cnt = 0, tick = 0, last_sw = -1000, last_probe = -100000, settle = 0, ir_base = -1;
+    ak_sleep_ms(20000);               /* let the AE settle before the first decision (5 s read garbage) */
     for (;;) {
         char mode[16] = "auto";
         FILE *f = fopen("/tmp/daynight.mode", "r");
         if (f) { if (!fgets(mode, sizeof(mode), f)) strcpy(mode, "auto"); fclose(f); }
-        int want, need;
-        if (!strncmp(mode, "day", 3))        { want = 0; need = 1; }
-        else if (!strncmp(mode, "night", 5)) { want = 1; need = 1; }
-        else {
-            /* own rule on the ISP luminance index (the vendor auto level does not switch with these libs):
-             * high index = dark scene. Wide hysteresis so the IR LEDs do not bounce us back to day. */
-            int lumi = -1;
-            ak_vpss_get_cur_lumi(VIDEO_DEV0, &lumi);
-            want = cur < 0 ? (lumi > d2n) : cur;
-            if (cur == 0 && lumi > d2n) want = 1;
-            /* At night the IR LEDs light the scene, so the luminance alone cannot tell "lit by IR" from
-             * "daylight". Every PROBE seconds: IR LEDs off for ~2.5 s, measure, IR back on. */
-            if (cur == 1 && tick - last_probe >= probe && tick - last_sw >= 30) {
-                last_probe = tick;
-                dn_gpio(DN_IR_LED, 0);
-                ak_sleep_ms(2500);
-                int l2 = -1;
-                ak_vpss_get_cur_lumi(VIDEO_DEV0, &l2);
-                printf("DAYNIGHT: probe without IR, lumi=%d (day if < %d)\n", l2, n2d);
-                if (l2 >= 0 && l2 < n2d) { dn_apply(0); cur = 0; cand = 0; cnt = 0; last_sw = tick; want = 0; }
+        int lumi = dn_lumi();
+        if (!strncmp(mode, "day", 3) || !strncmp(mode, "night", 5)) {
+            int want = mode[0] == 'n';
+            if (want != cur) { dn_apply(want); cur = want; last_sw = settle = tick; ir_base = -1; }
+            cnt = 0;
+        } else if (cur < 0) {
+            int l2 = dn_probe(0);
+            int night = l2 > (n2d + nlvl) / 2;
+            printf("DAYNIGHT: start probe lumi=%d\n", l2);
+            dn_apply(night); cur = night; last_sw = settle = last_probe = tick; ir_base = -1;
+        } else if (cur == 0) {
+            /* day: a high index only means "maybe night" -> confirm on the night scale */
+            cnt = lumi > d2n ? cnt + 1 : 0;
+            if (cnt >= 3 && tick - last_sw >= 30 && tick - last_probe >= probe) {
+                int l2 = dn_probe(0);
+                printf("DAYNIGHT: day lumi=%d, probe lumi=%d (night if > %d)\n", lumi, l2, nlvl);
+                last_probe = tick; cnt = 0;
+                if (l2 > nlvl) { dn_apply(1); cur = 1; last_sw = settle = tick; ir_base = -1; }
+                else dn_set(0, 0);
+            }
+        } else {
+            /* night: the IR LEDs light the scene, so only a probe (IR off) tells real daylight.
+             * Probe when the IR-lit index drops (scene brighter), or every DN_PROBE_MAX s. */
+            if (tick - settle >= 20) {
+                if (ir_base < 0 || lumi > ir_base) ir_base = lumi;
+            }
+            bright_cnt = (ir_base > 0 && lumi >= 0 && lumi * 100 < ir_base * brighter) ? bright_cnt + 1 : 0;
+            int early = bright_cnt >= bright_sec;
+            if (tick - last_sw >= 30 && tick - last_probe >= probe && (early || tick - last_probe >= probe_max)) {
+                int l2 = dn_probe(1);
+                printf("DAYNIGHT: night lumi=%d base=%d, probe lumi=%d (day if < %d)\n", lumi, ir_base, l2, n2d);
+                last_probe = settle = tick; ir_base = -1; bright_cnt = 0;
+                if (l2 >= 0 && l2 < n2d) { dn_apply(0); cur = 0; last_sw = tick; }
                 else dn_gpio(DN_IR_LED, 1);
             }
-            need = cur < 0 ? 1 : 3;           /* 3 consecutive seconds before switching */
-            if (cur >= 0 && want != cur && tick - last_sw < 30) want = cur;   /* minimum 30 s per state */
-        }
-        if (want != cur) {
-            cnt = (want == cand) ? cnt + 1 : 1;
-            cand = want;
-            if (cnt >= need) { dn_apply(want); cur = want; cnt = 0; last_sw = tick; }
-        } else {
-            cnt = 0;
         }
         if (++tick % 2 == 0) {
-            int lumi = -1;
-            ak_vpss_get_cur_lumi(VIDEO_DEV0, &lumi);
             char line[96];
             snprintf(line, sizeof(line), "mode=%s state=%s lumi=%d\n", strtok(mode, "\r\n") ? mode : "auto",
-                     cur ? "night" : "day", lumi);
+                     cur ? "night" : "day", dn_lumi());
             dn_write("/tmp/daynight.log", line);
         }
         ak_sleep_ms(1000);
